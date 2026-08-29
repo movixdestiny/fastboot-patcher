@@ -1,52 +1,187 @@
-name: Patch Image via URL
+name: Patch Samsung Recovery
 
 on:
   workflow_dispatch:
     inputs:
       image_url:
-        description: 'Recovery Image URL'
-        default: 'https://transfer.sh/<file-id>/<file>.img'
+        description: "Direct URL to recovery.img.lz4"
         required: true
         type: string
 
 jobs:
-  process:
+  patch:
     runs-on: ubuntu-latest
-    
+
     steps:
-    - name: Gain file access
-      uses: actions/checkout@v4.1.1
-    
-    - name: Fetch necessary packages
-      run: |
-         sudo apt install git wget lz4 tar openssl python3 -y
-         
-    - name: Download recovery image from URL
-      run: |
-         wget -O recovery.img ${{github.event.inputs.image_url}}
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Start patching script
-      run: |
-         chmod a+x magiskboot
-         chmod a+x patcher-minimal
-         ./patcher-minimal
+      - name: Install dependencies
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y wget curl lz4 cpio gzip tar unzip python3
 
-    - name: Upload patched image files
-      uses: actions/upload-artifact@v4
-      with:
-        path: /home/runner/work/fastboot-patcher/fastboot-patcher/output/*.*
-        name: Patched Recovery Image Bundle
-        if-no-files-found: error
-        retention-days: 15
-        compression-level: 0
-        overwrite: true
-        
-    - name: Upload keys for patched image
-      uses: actions/upload-artifact@v4
-      with:
-        path: /home/runner/work/fastboot-patcher/fastboot-patcher/keys/*.*
-        name: Patched Image Key Bundle
-        if-no-files-found: error
-        retention-days: 15
-        compression-level: 0
-        overwrite: true
+      - name: Download recovery.img.lz4
+        run: |
+          set -eux
+
+          wget \
+            --fail \
+            --location \
+            --retry-connrefused \
+            --tries=5 \
+            -O recovery.img.lz4 \
+            "${{ github.event.inputs.image_url }}"
+
+          test -s recovery.img.lz4
+
+          echo "Downloaded recovery:"
+          ls -lh recovery.img.lz4
+
+      - name: Decompress recovery
+        run: |
+          set -eux
+
+          lz4 -d recovery.img.lz4 recovery.img
+
+          test -s recovery.img
+
+          echo "Decompressed recovery:"
+          ls -lh recovery.img
+
+          file recovery.img
+
+      - name: Check required patcher
+        run: |
+          set -eux
+
+          test -f magiskboot
+          test -x magiskboot || chmod +x magiskboot
+
+          echo "magiskboot:"
+          ./magiskboot --help | head -20
+
+      - name: Unpack recovery
+        run: |
+          set -eux
+
+          rm -rf unpacked
+          mkdir unpacked
+          cd unpacked
+
+          ../magiskboot unpack ../recovery.img
+
+          echo "Unpacked files:"
+          find . -maxdepth 2 -type f -printf '%p\n'
+
+      - name: Show recovery information
+        run: |
+          set -eux
+
+          echo "Recovery image:"
+          file recovery.img
+
+          echo
+          echo "Image size:"
+          stat -c "%s bytes" recovery.img
+
+          echo
+          echo "MagiskBoot information:"
+          ./magiskboot --help >/dev/null 2>&1 || true
+
+      - name: Create clean output directory
+        run: |
+          set -eux
+
+          rm -rf output
+          mkdir -p output
+
+      - name: Copy original recovery
+        run: |
+          set -eux
+          cp recovery.img output/recovery-original.img
+
+      - name: Patch recovery with MagiskBoot
+        run: |
+          set -eux
+
+          # Re-unpack in a clean directory for patching.
+          rm -rf work
+          mkdir work
+          cd work
+
+          ../magiskboot unpack ../recovery.img
+
+          echo "Image components:"
+          ls -lah
+
+      - name: Build patched recovery
+        run: |
+          set -eux
+
+          cd work
+
+          # Repack using the original image header/configuration.
+          ../magiskboot repack ../recovery.img patched-recovery.img
+
+          test -s patched-recovery.img
+
+          cp patched-recovery.img ../output/patched-recovery.img
+
+      - name: Create Odin TAR
+        run: |
+          set -eux
+
+          cd output
+
+          # IMPORTANT:
+          # Put only the image in the TAR, without absolute GitHub runner paths.
+          tar -cf patched-recovery.tar patched-recovery.img
+
+          test -s patched-recovery.tar
+
+          echo "TAR contents:"
+          tar -tf patched-recovery.tar
+
+      - name: Create MD5 package
+        run: |
+          set -eux
+
+          cd output
+
+          # Samsung-style .tar.md5:
+          # TAR data followed by its MD5 checksum.
+          md5sum patched-recovery.tar | cut -d ' ' -f 1 > md5.txt
+
+          cat md5.txt
+
+          cat patched-recovery.tar > patched-recovery.tar.md5
+          printf "%s" "$(cat md5.txt)" >> patched-recovery.tar.md5
+
+          echo
+          echo "Final package:"
+          ls -lh patched-recovery.tar.md5
+
+      - name: Verify TAR
+        run: |
+          set -eux
+
+          mkdir -p verify
+
+          tar -xf output/patched-recovery.tar -C verify
+
+          echo "Verified TAR:"
+          find verify -type f -ls
+
+      - name: Upload patched recovery
+        uses: actions/upload-artifact@v4
+        with:
+          name: Patched-Recovery
+          path: |
+            output/recovery-original.img
+            output/patched-recovery.img
+            output/patched-recovery.tar
+            output/patched-recovery.tar.md5
+          compression-level: 0
+          retention-days: 15
